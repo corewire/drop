@@ -1,7 +1,7 @@
-# syntax=docker/dockerfile:1.27
+# syntax=docker/dockerfile:1.27.1
 
 # Build the manager binary
-FROM --platform=$BUILDPLATFORM docker.io/golang:1.27 AS builder
+FROM --platform=$BUILDPLATFORM docker.io/golang:1.27.3 AS builder
 ARG BUILDPLATFORM
 ARG TARGETOS
 ARG TARGETARCH
