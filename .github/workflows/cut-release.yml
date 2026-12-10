@@ -7,11 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "Version bump level"
+        description: "Version bump level (auto derives it from conventional commits and breaking PR labels)"
         required: true
-        default: "patch"
+        default: "auto"
         type: choice
         options:
+          - auto
           - patch
           - minor
           - major
@@ -29,6 +30,7 @@ on:
 permissions:
   contents: write
   actions: write
+  pull-requests: read
 
 jobs:
   cut:
@@ -59,9 +61,65 @@ jobs:
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
 
+      - name: Determine bump level
+        id: bump
+        if: steps.changes.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REQUESTED: ${{ inputs.bump || 'auto' }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          LATEST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
+          if [[ -n "$LATEST_TAG" ]]; then
+            RANGE="$LATEST_TAG..HEAD"
+            SINCE=$(date -u -d "@$(git log -1 --format=%ct "$LATEST_TAG")" +%Y-%m-%dT%H:%M:%SZ)
+          else
+            RANGE="HEAD"
+            SINCE="1970-01-01T00:00:00Z"
+          fi
+
+          rank() { case "$1" in major) echo 3 ;; minor) echo 2 ;; patch) echo 1 ;; *) echo 0 ;; esac; }
+          LEVEL=none
+          raise() { if (( $(rank "$1") > $(rank "$LEVEL") )); then LEVEL="$1"; fi; }
+
+          SUBJECT_RE='^([A-Za-z]+)(\([^)]*\))?(!)?: '
+          while IFS= read -r -d '' MSG; do
+            SUBJECT="${MSG%%$'\n'*}"
+            if [[ "$SUBJECT" =~ $SUBJECT_RE ]]; then
+              TYPE="${BASH_REMATCH[1],,}"
+              if [[ -n "${BASH_REMATCH[3]}" ]]; then raise major; fi
+              case "$TYPE" in
+                feat) raise minor ;;
+                fix|perf) raise patch ;;
+              esac
+            fi
+            if grep -qE '^BREAKING[ -]CHANGE:' <<< "$MSG"; then raise major; fi
+          done < <(git log --format='%B%x00' "$RANGE")
+
+          BREAKING_PRS=$(gh pr list --state merged --search "merged:>=$SINCE" --limit 500 \
+            --json number,labels \
+            --jq '.[] | select([.labels[].name | ascii_downcase] | any(. == "breaking" or . == "breaking-change")) | .number')
+          if [[ -n "$BREAKING_PRS" ]]; then
+            echo "Breaking PRs merged since ${LATEST_TAG:-the first commit}: $(echo "$BREAKING_PRS" | tr '\n' ' ')"
+            raise major
+          fi
+
+          if [[ "$REQUESTED" != "auto" ]]; then
+            LEVEL="$REQUESTED"
+          elif [[ "$LEVEL" == "none" && "$FORCE" == "true" ]]; then
+            LEVEL="patch"
+          fi
+
+          if [[ "$LEVEL" == "none" ]]; then
+            echo "No version-bumping commits since ${LATEST_TAG:-the first commit}; skipping release."
+          fi
+          echo "Bump level: $LEVEL"
+          echo "level=$LEVEL" >> "$GITHUB_OUTPUT"
+
       - name: Determine next tag
         id: version
-        if: steps.changes.outputs.skip != 'true'
+        if: steps.changes.outputs.skip != 'true' && steps.bump.outputs.level != 'none'
         run: |
           LATEST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)
           if [[ -z "$LATEST_TAG" ]]; then
@@ -72,7 +130,7 @@ jobs:
           MINOR=$(echo "$LATEST_TAG" | sed 's/^v//' | cut -d. -f2)
           PATCH=$(echo "$LATEST_TAG" | sed 's/^v//' | cut -d. -f3)
 
-          BUMP="${{ inputs.bump || 'patch' }}"
+          BUMP="${{ steps.bump.outputs.level }}"
           case "$BUMP" in
             major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
             minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
@@ -96,7 +154,7 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Create and push tag
-        if: steps.changes.outputs.skip != 'true'
+        if: steps.changes.outputs.skip != 'true' && steps.bump.outputs.level != 'none'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           git config user.name "github-actions[bot]"
@@ -105,7 +163,7 @@ jobs:
           git push origin "$VERSION"
 
       - name: Run release workflow on tag
-        if: steps.changes.outputs.skip != 'true'
+        if: steps.changes.outputs.skip != 'true' && steps.bump.outputs.level != 'none'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run release.yml --ref "${{ steps.version.outputs.version }}"

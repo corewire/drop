@@ -34,10 +34,25 @@ That's it. The CI pipeline handles the rest.
 
 Chart version in `charts/drop/Chart.yaml` tracks the app version.
 
+## Automatic Version Bump
+
+`cut-release.yml` runs weekly and on manual dispatch. With bump `auto` (the default) it derives the
+bump from the commits since the last stable tag, per [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
+
+| Change since last tag | Bump |
+|-----------------------|------|
+| `fix:` or `perf:` | PATCH |
+| `feat:` | MINOR |
+| `type!:` / `type(scope)!:`, a `BREAKING CHANGE:` footer, or a merged PR labeled `breaking` / `breaking-change` | MAJOR |
+| Only other types (`docs`, `chore`, `ci`, ...) | none, no release is cut |
+
+A manual run can override this with an explicit `patch`, `minor` or `major`.
+
 ## CI Workflows
 
 | Workflow | Trigger | Purpose |
 |----------|---------|---------|
 | `ci.yml` | Push, PR | Lint + test + build + e2e |
 | `release.yml` | Tag push | Multi-arch build + publish |
+| `cut-release.yml` | Weekly, manual | Determine bump, create tag, start `release.yml` |
 | `docs.yml` | docs/ changes | Hugo build + GitHub Pages deploy |
